@@ -1,0 +1,9 @@
+node_modules/
+data/
+dist/
+.sites-runtime/
+.env*
+*.sqlite*
+*.zip
+.DS_Store
+

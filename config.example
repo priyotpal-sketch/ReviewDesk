@@ -1,0 +1,9 @@
+# Copy this file as .env next to package.json. Fill only the services you use.
+PORT=4173
+# Install and pull a local model first, then uncomment the next line.
+# OLLAMA_MODEL=qwen2.5-coder:1.5b
+# Register an OAuth App using the callback shown in Account.
+GITHUB_CLIENT_ID=
+GITHUB_CLIENT_SECRET=
+# Setting this to true requests public_repo when signing in with GitHub.
+GITHUB_COMMENTS=false

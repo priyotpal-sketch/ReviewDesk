@@ -1,0 +1,448 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="theme-color" content="#132d2b" />
+    <title>ReviewDesk · Code review</title>
+    <meta
+      name="description"
+      content="A private workbench for reviewing GitHub pull requests and diffs."
+    />
+    <link rel="icon" href="/icon.svg" />
+    <link rel="stylesheet" href="/theme.css" />
+  </head>
+  <body>
+    <aside class="rail">
+      <div class="brand"><img src="/icon.svg" width="36" height="36" alt="" />ReviewDesk</div>
+      <div class="rail-label">Workspace</div>
+      <nav aria-label="Workspace navigation">
+        <button data-page="workbench" class="nav active">
+          <span data-icon="layout"></span>Workbench</button
+        ><button data-page="history" class="nav">
+          <span data-icon="history"></span>Review history
+        </button>
+        <button data-page="dashboard" class="nav"><span data-icon="chart"></span>Quality</button>
+        <button data-page="automation" class="nav">
+          <span data-icon="branch"></span>Automation
+        </button>
+        <button data-page="account" class="nav"><span data-icon="user"></span>Account</button>
+      </nav>
+      <div class="rail-label second">Resources</div>
+      <button data-page="guide" class="nav"><span data-icon="book"></span>Field guide</button>
+      <div class="rail-foot">
+        <span data-icon="shield"></span>
+        <div id="workspace-label">Private workspace<small>ReviewDesk 2.0</small></div>
+      </div>
+    </aside>
+    <main>
+      <header class="top">
+        <span>Workspace <i>/</i> <strong id="crumb">Workbench</strong></span
+        ><button class="user-link" id="user-link">
+          <span data-icon="user"></span><span id="user-name">Account</span>
+        </button>
+      </header>
+      <div class="wrap">
+        <section id="workbench">
+          <div class="hero">
+            <div>
+              <div class="eyebrow"><span class="dash"></span> Developer tools</div>
+              <h1>Review workbench</h1>
+              <p>Review a pull request, a project or a code snippet.</p>
+            </div>
+            <svg class="hero-art" viewBox="0 0 260 158" aria-hidden="true" fill="none">
+              <defs>
+                <pattern id="dots" width="12" height="12" patternUnits="userSpaceOnUse">
+                  <circle cx="2" cy="2" r="1" fill="#61837e" />
+                </pattern>
+              </defs>
+              <rect width="260" height="158" fill="url(#dots)" opacity=".48" />
+              <g stroke-linejoin="round">
+                <path d="m39 88 102-54 90 47-101 58z" fill="#254945" stroke="#679486" />
+                <path d="m38 77 102-54 91 47-101 57z" fill="#2c554b" stroke="#8eae95" />
+                <path d="m37 64 103-55 91 48-102 57z" fill="#b6f1b1" stroke="#e6ffda" />
+                <g stroke="#2b5549" stroke-width="3.5" stroke-linecap="round">
+                  <path d="m81 57 19-10m-12 20 47-25m-37 30 31-16m-19 22 40-21" />
+                  <path d="m147 29 16 8m-7 5 10-5" stroke-width="2.5" />
+                </g>
+                <path d="m149 104 39-21 25 13-39 22z" fill="#ffb992" stroke="#254945" />
+                <path d="m167 102 6 3 13-9" stroke="#4f3025" stroke-width="2.6" />
+                <path
+                  d="m18 90 9 5m-5-9 1 10m205 16 8-4m-4-3v9"
+                  stroke="#a4bab0"
+                  stroke-width="1.5"
+                />
+              </g>
+            </svg>
+          </div>
+          <section class="card intake">
+            <div class="tabs" role="group" aria-label="Input source">
+              <button id="git-tab" aria-pressed="true" class="on">
+                <span data-icon="branch"></span>GitHub PR</button
+              ><button id="code-tab" aria-pressed="false">
+                <span data-icon="code"></span>Paste code</button
+              ><button id="diff-tab" aria-pressed="false">
+                <span data-icon="code"></span>Paste diff
+              </button>
+              <button id="repo-tab" aria-pressed="false">
+                <span data-icon="files"></span>Repository
+              </button>
+              <button id="files-tab" aria-pressed="false">
+                <span data-icon="file"></span>Local files
+              </button>
+            </div>
+            <form id="review-form">
+              <div id="repo-fields" hidden>
+                <label for="repository-url">Public GitHub repository</label>
+                <input
+                  type="url"
+                  id="repository-url"
+                  disabled
+                  placeholder="https://github.com/owner/repository"
+                />
+                <p class="help">
+                  Scans up to 12 source files from the default branch, with smaller implementation
+                  files first.
+                </p>
+              </div>
+              <div id="files-fields" hidden>
+                <label for="files-input">Select code files or a project folder</label>
+                <div class="file-actions">
+                  <input
+                    id="files-input"
+                    type="file"
+                    multiple
+                    accept=".js,.ts,.jsx,.tsx,.mjs,.cjs,.py,.cpp,.c,.cc,.h,.hpp"
+                  /><label for="folder-input" class="light-btn">Choose folder</label
+                  ><input type="file" id="folder-input" webkitdirectory multiple hidden />
+                </div>
+                <p class="help" id="files-preview">
+                  Choose up to 40 files. Only supported source files will be included.
+                </p>
+              </div>
+              <div id="git-fields">
+                <label for="pr">Pull request URL</label
+                ><input
+                  id="pr"
+                  type="url"
+                  placeholder="https://github.com/owner/repo/pull/123"
+                  autocomplete="off"
+                  required
+                />
+              </div>
+              <div id="code-fields" hidden>
+                <div class="lang">
+                  <label for="code-input">Source code</label
+                  ><select id="language" aria-label="Programming language">
+                    <option value="cpp">C++</option>
+                    <option value="c">C</option>
+                    <option value="javascript">JavaScript</option>
+                    <option value="typescript">TypeScript</option>
+                    <option value="python">Python</option>
+                  </select>
+                </div>
+                <textarea
+                  id="code-input"
+                  rows="8"
+                  spellcheck="false"
+                  maxlength="119000"
+                  placeholder="Paste a function or a full solution here"
+                ></textarea>
+              </div>
+              <div id="diff-fields" hidden>
+                <label for="patch">Unified diff</label
+                ><textarea
+                  id="patch"
+                  spellcheck="false"
+                  rows="5"
+                  maxlength="120000"
+                  placeholder="Paste the output of git diff here"
+                ></textarea>
+              </div>
+              <div class="form-actions">
+                <button class="primary" id="run"><span data-icon="play"></span>Run review</button
+                ><button type="button" id="sample" class="text-btn">Try example patch</button
+                ><button type="button" id="cpp-example" class="text-btn">Load C++ example</button>
+              </div>
+            </form>
+          </section>
+          <div class="result-head">
+            <div class="eyebrow">Review output</div>
+            <div class="output-title">
+              <h2 id="out-title">Leaderboard utilities</h2>
+              <span class="tag" id="source-label">Example preview</span>
+            </div>
+            <p id="output-meta"></p>
+          </div>
+          <div class="metrics" id="metrics"></div>
+          <div class="view-switch" role="group" aria-label="Review details">
+            <button data-view="findings" aria-pressed="true">Findings</button>
+            <button data-view="analysis" aria-pressed="false">Complexity &amp; fixes</button>
+            <button data-view="tests" aria-pressed="false">Test cases</button>
+            <button data-view="chat" aria-pressed="false">Ask about code</button>
+          </div>
+          <div id="smart-panel" class="card" hidden>
+            <div class="panel-head">
+              <h3 id="smart-title">File analysis</h3>
+              <select id="choose-file" aria-label="Active file"></select>
+            </div>
+            <div class="pad" id="analysis-view" hidden></div>
+            <div class="pad" id="tests-view" hidden></div>
+            <div class="pad" id="chat-view" hidden>
+              <div class="chat-options">
+                <label for="chat-mode">Answer with</label
+                ><select id="chat-mode">
+                  <option value="rules">Built-in checks</option>
+                  <option value="model">On-device AI</option>
+                  <option value="copy">Copy prompt for ChatGPT</option>
+                </select>
+              </div>
+              <div id="chat-log" role="log" aria-live="polite"></div>
+              <div class="question-chips">
+                <button type="button">Explain the time complexity</button
+                ><button type="button">How can I optimize this?</button
+                ><button type="button">Which edge cases should I test?</button>
+              </div>
+              <form id="ask-form">
+                <label for="ask">Question about the selected file</label
+                ><textarea
+                  id="ask"
+                  rows="2"
+                  maxlength="1600"
+                  required
+                  placeholder="Why does line 3 fail for empty input?"
+                ></textarea
+                ><button class="primary" id="send-question">Ask</button>
+              </form>
+              <div id="prompt-copy" hidden>
+                <label for="prompt-text">Review the prompt, then copy it into your chat</label
+                ><textarea rows="5" readonly id="prompt-text"></textarea
+                ><button id="copy-chat" class="light-btn">Copy prompt</button>
+              </div>
+            </div>
+          </div>
+          <div class="result-grid">
+            <section class="card findings">
+              <div class="panel-head">
+                <h3><span data-icon="list"></span> Findings</h3>
+                <select id="filter" aria-label="Filter findings">
+                  <option>All findings</option>
+                  <option>Warnings</option>
+                  <option>Notes</option>
+                  <option>AI only</option>
+                </select>
+              </div>
+              <div id="finding-list"></div>
+            </section>
+            <div class="rstack">
+              <section class="card">
+                <div class="panel-head">
+                  <h3><span data-icon="files"></span> Changed files</h3>
+                </div>
+                <div id="file-list"></div>
+              </section>
+              <section class="card ai-box">
+                <div class="small-label"><span data-icon="spark"></span> Model review</div>
+                <h3>Add an AI perspective</h3>
+                <p id="ai-copy">Run an optional second pass on the added lines.</p>
+                <button class="light-btn" id="ai-go">Review with AI</button>
+              </section>
+            </div>
+          </div>
+          <section class="card diff-card" id="diff-section">
+            <div class="panel-head">
+              <h3><span data-icon="code"></span> Diff viewer</h3>
+              <span id="diff-file" class="mono"></span>
+            </div>
+            <div class="diff-scroll" id="diff-body" tabindex="0" aria-label="Diff lines"></div>
+          </section>
+          <div class="export-bar">
+            <button class="light-btn" id="publish-preview" hidden>Preview GitHub comment</button>
+            <button class="light-btn" id="export">
+              <span data-icon="download"></span> Export Markdown
+            </button>
+          </div>
+        </section>
+        <section id="history" hidden>
+          <div class="page-head">
+            <div class="eyebrow">Workspace</div>
+            <h1>Review history</h1>
+            <p>Open a saved review or delete it from your private workspace.</p>
+          </div>
+          <div id="history-list" class="card"></div>
+        </section>
+        <section id="dashboard" hidden>
+          <div class="page-head">
+            <h1>Code quality</h1>
+            <p>Trends across your 40 most recent saved reviews, excluding example patches.</p>
+          </div>
+          <div id="dashboard-content" aria-live="polite"></div>
+        </section>
+        <section id="automation" hidden>
+          <div class="page-head">
+            <h1>Automatic PR reviews</h1>
+            <p>
+              Check changes on GitHub when a pull request opens, reopens or receives a new commit.
+            </p>
+          </div>
+          <div class="card guide">
+            <h2>Install the workflow</h2>
+            <p>
+              Download the workflow, add it to your repository as
+              <code>.github/workflows/reviewdesk.yml</code> and commit it to the default branch.
+              GitHub Actions must be enabled.
+            </p>
+            <button class="primary" id="download-workflow">Download workflow</button>
+            <h2>Inspect the report</h2>
+            <p>
+              Open the pull request’s Checks tab and select ReviewDesk. The job summary gives you a
+              report, a commit ID and a report fingerprint. The check analyzes the patch without
+              executing submitted code.
+            </p>
+            <h2>Publish as a bot</h2>
+            <p>
+              To approve the exact report, go to Actions, open ReviewDesk and choose Run workflow on
+              the default branch. Enter the PR number, full commit ID and report fingerprint from
+              the summary. The bot checks the revision and report again before posting.
+            </p>
+            <p>
+              For a one-off comment under your own GitHub account, sign in through the local server
+              with comment access enabled. Open a PR review and select Preview GitHub comment.
+            </p>
+          </div>
+        </section>
+        <section id="account" hidden>
+          <div class="page-head">
+            <h1>Account</h1>
+            <p id="account-summary"></p>
+          </div>
+          <div class="card guide" id="local-account" hidden>
+            <form id="sign-form">
+              <label for="username">Local username</label
+              ><input id="username" minlength="3" maxlength="32" autocomplete="username" required />
+              <label for="password">Password</label
+              ><input
+                id="password"
+                type="password"
+                minlength="10"
+                maxlength="128"
+                autocomplete="current-password"
+                required
+              />
+              <div class="form-actions">
+                <button value="login" class="primary">Sign in</button
+                ><button value="register" class="light-btn">Create account</button>
+              </div>
+            </form>
+            <button id="logout" class="light-btn" hidden>Sign out</button>
+            <h2>GitHub sign-in</h2>
+            <p id="github-state"></p>
+            <a href="/api/auth/github" id="github-connect" class="primary" hidden
+              >Continue with GitHub</a
+            >
+            <details>
+              <summary>Configure GitHub OAuth</summary>
+              <p>
+                Register an OAuth app in GitHub Developer Settings. Set the homepage to this
+                server’s address and use this callback URL.
+              </p>
+              <code id="callback-url"></code>
+              <p>
+                Copy config.example to .env in the project folder. Fill in GITHUB_CLIENT_ID and
+                GITHUB_CLIENT_SECRET, then restart the server. Set GITHUB_COMMENTS=true only if you
+                want GitHub’s public_repo permission for posting.
+              </p>
+            </details>
+          </div>
+          <div class="card guide">
+            <h2>AI settings</h2>
+            <p id="model-state"></p>
+            <p>
+              Use the built-in browser model when available. For Ollama, set OLLAMA_MODEL in the
+              local .env file and restart ReviewDesk. You can also inspect and copy a prompt for
+              ChatGPT.
+            </p>
+          </div>
+        </section>
+        <section id="guide" hidden>
+          <div class="page-head">
+            <div class="eyebrow">Resources</div>
+            <h1>Field guide</h1>
+            <p>How ReviewDesk reads changes and where your code goes.</p>
+          </div>
+          <div class="card guide">
+            <h2>Choose a source</h2>
+            <p>
+              Paste a code snippet, a public GitHub pull request link or the output of
+              <code>git diff</code>. Private repository access is never requested. A pasted diff is
+              saved in this workspace, so remove secrets before importing.
+            </p>
+            <h2>Read the evidence</h2>
+            <p>
+              Rules look for common C, C++, JavaScript, TypeScript and Python patterns in added
+              lines. Click a finding to jump to its line. An empty result only means the available
+              checks found nothing. To post feedback on GitHub, preview and approve the comment
+              first.
+            </p>
+            <h2>Run an optional model</h2>
+            <p>
+              Use a supported browser’s on-device language model, or configure Ollama when running
+              the project locally. You can also copy the review prompt into a chat and import a JSON
+              response. The prompt includes a limited selection of added lines. Suggestions are
+              labeled AI and validated against real line numbers. Read each suggestion before
+              applying it.
+            </p>
+            <h2>Know the limits</h2>
+            <p>
+              One review can contain up to 40 files, 2,000 diff lines and 120,000 characters. GitHub
+              imports identify skipped files. History retains the newest 40 reviews per workspace.
+              Use Export Markdown for a permanent copy.
+            </p>
+          </div>
+        </section>
+        <footer>ReviewDesk <span>Code review workspace</span></footer>
+      </div>
+    </main>
+    <div id="status" role="status" aria-live="polite" hidden></div>
+    <dialog id="publish-dialog">
+      <h2>Preview GitHub comment</h2>
+      <p id="publish-destination"></p>
+      <pre id="comment-body"></pre>
+      <p id="publish-status" role="status"></p>
+      <div class="form-actions">
+        <button class="primary" id="confirm-publish">Approve and post</button
+        ><button class="light-btn" id="close-publish">Close</button>
+      </div>
+    </dialog>
+    <dialog id="ai-dialog">
+      <div class="small-label"><span data-icon="spark"></span> Optional analysis</div>
+      <h2>Review with AI</h2>
+      <p id="model-note"></p>
+      <p id="model-progress" aria-live="polite"></p>
+      <details id="handoff">
+        <summary>Use ChatGPT manually</summary>
+        <p>
+          Inspect the prompt first. Only share code you have permission to share. Copy it into a
+          chat, then paste the JSON response here. Nothing is sent automatically.
+        </p>
+        <label for="model-prompt">Prompt and selected lines</label
+        ><textarea id="model-prompt" rows="4" readonly></textarea>
+        <button id="copy-prompt" class="light-btn">Copy prompt</button>
+        <label for="model-reply">Model response</label
+        ><textarea
+          id="model-reply"
+          rows="4"
+          spellcheck="false"
+          maxlength="50000"
+          placeholder='{"findings":[]}'
+        ></textarea>
+        <button id="apply-reply" class="light-btn">Import findings</button>
+      </details>
+      <div class="form-actions">
+        <button class="primary" id="model-start">Run model</button
+        ><button class="light-btn" id="model-close">Close</button>
+      </div>
+    </dialog>
+    <script type="module" src="/ui.js"></script>
+  </body>
+</html>
