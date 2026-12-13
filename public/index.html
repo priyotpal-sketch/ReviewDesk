@@ -32,7 +32,7 @@
       <button data-page="guide" class="nav"><span data-icon="book"></span>Field guide</button>
       <div class="rail-foot">
         <span data-icon="shield"></span>
-        <div id="workspace-label">Private workspace<small>ReviewDesk 2.0</small></div>
+        <div id="workspace-label">Private workspace<small>ReviewDesk 3.0</small></div>
       </div>
     </aside>
     <main>
@@ -101,7 +101,7 @@
                   placeholder="https://github.com/owner/repository"
                 />
                 <p class="help">
-                  Scans up to 12 source files from the default branch, with smaller implementation
+                  Scans up to 32 source files from the default branch, with smaller implementation
                   files first.
                 </p>
               </div>
@@ -117,7 +117,7 @@
                   ><input type="file" id="folder-input" webkitdirectory multiple hidden />
                 </div>
                 <p class="help" id="files-preview">
-                  Choose up to 40 files. Only supported source files will be included.
+                  Large selections stream in this tab. Export results before closing it.
                 </p>
               </div>
               <div id="git-fields">
@@ -145,7 +145,6 @@
                   id="code-input"
                   rows="8"
                   spellcheck="false"
-                  maxlength="119000"
                   placeholder="Paste a function or a full solution here"
                 ></textarea>
               </div>
@@ -155,7 +154,6 @@
                   id="patch"
                   spellcheck="false"
                   rows="5"
-                  maxlength="120000"
                   placeholder="Paste the output of git diff here"
                 ></textarea>
               </div>
@@ -163,6 +161,19 @@
                 <button class="primary" id="run"><span data-icon="play"></span>Run review</button
                 ><button type="button" id="sample" class="text-btn">Try example patch</button
                 ><button type="button" id="cpp-example" class="text-btn">Load C++ example</button>
+                <button type="button" class="text-btn" id="challenge">
+                  Load binary search challenge
+                </button>
+              </div>
+              <div id="scan-status" class="toolbar" hidden>
+                <progress
+                  id="scan-progress"
+                  aria-label="Source scanned"
+                  max="100"
+                  value="0"
+                ></progress>
+                <span role="status" id="scan-label">Reading files…</span>
+                <button type="button" id="stop-scan" class="light-btn">Cancel</button>
               </div>
             </form>
           </section>
@@ -173,6 +184,7 @@
               <span class="tag" id="source-label">Example preview</span>
             </div>
             <p id="output-meta"></p>
+            <div class="scan-note" id="scan-note" hidden></div>
           </div>
           <div class="metrics" id="metrics"></div>
           <div class="view-switch" role="group" aria-label="Review details">
@@ -232,6 +244,19 @@
                   <option>AI only</option>
                 </select>
               </div>
+              <div class="toolbar" id="search-tools" hidden>
+                <input
+                  type="search"
+                  id="find-term"
+                  placeholder="Search findings, files or lines"
+                  aria-label="Search findings, files or lines"
+                />
+                <div id="hit-nav" class="pager">
+                  <button id="hit-prev" aria-label="Previous findings">‹</button>
+                  <span id="hit-range" aria-live="polite"></span>
+                  <button id="hit-next" aria-label="Next findings">›</button>
+                </div>
+              </div>
               <div id="finding-list"></div>
             </section>
             <div class="rstack">
@@ -254,9 +279,26 @@
               <h3><span data-icon="code"></span> Diff viewer</h3>
               <span id="diff-file" class="mono"></span>
             </div>
+            <form class="toolbar" id="line-nav" hidden>
+              <div class="pager">
+                <button id="line-prev" type="button" aria-label="Previous lines">‹</button>
+                <span id="line-range"></span>
+                <button id="line-next" type="button" aria-label="Next lines">›</button>
+              </div>
+              <input
+                type="number"
+                id="line-target"
+                aria-label="Jump to line"
+                placeholder="Line #"
+                min="1"
+                required
+              />
+              <button class="light-btn">Go to line</button>
+            </form>
             <div class="diff-scroll" id="diff-body" tabindex="0" aria-label="Diff lines"></div>
           </section>
           <div class="export-bar">
+            <button class="light-btn" id="all-export" hidden>Export all findings · JSONL</button>
             <button class="light-btn" id="publish-preview" hidden>Preview GitHub comment</button>
             <button class="light-btn" id="export">
               <span data-icon="download"></span> Export Markdown
@@ -394,9 +436,11 @@
             </p>
             <h2>Know the limits</h2>
             <p>
-              One review can contain up to 40 files, 2,000 diff lines and 120,000 characters. GitHub
-              imports identify skipped files. History retains the newest 40 reviews per workspace.
-              Use Export Markdown for a permanent copy.
+              Large snippets, diffs and local files stream in a background worker. There is no fixed
+              line count. Available memory, individual line length and browser storage still matter.
+              Export streamed results before opening another review. The viewer shows 160 rows per
+              page. GitHub imports identify skipped files. History retains the newest 40 reviews per
+              workspace. Use Export Markdown for a permanent copy.
             </p>
           </div>
         </section>
@@ -418,6 +462,17 @@
       <div class="small-label"><span data-icon="spark"></span> Optional analysis</div>
       <h2>Review with AI</h2>
       <p id="model-note"></p>
+      <div id="model-choices" hidden>
+        <label for="model-depth">Model coverage</label>
+        <select id="model-depth">
+          <option value="sample">Quick sample</option>
+          <option value="all">All added lines · sequential batches</option>
+        </select>
+        <p class="help">
+          A full pass can take a long time on large inputs. Export its findings before leaving this
+          review. The manual prompt below uses a sample.
+        </p>
+      </div>
       <p id="model-progress" aria-live="polite"></p>
       <details id="handoff">
         <summary>Use ChatGPT manually</summary>
@@ -440,6 +495,7 @@
       </details>
       <div class="form-actions">
         <button class="primary" id="model-start">Run model</button
+        ><button class="light-btn" hidden id="stop-model">Stop review</button
         ><button class="light-btn" id="model-close">Close</button>
       </div>
     </dialog>

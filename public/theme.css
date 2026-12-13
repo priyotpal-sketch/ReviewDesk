@@ -537,7 +537,7 @@ code {
 }
 .diff-row {
   display: grid;
-  grid-template-columns: 39px 39px 20px 1fr;
+  grid-template-columns: 9ch 9ch 20px 1fr;
   min-width: max-content;
   white-space: pre;
   line-height: 1.7;
@@ -1329,4 +1329,81 @@ body {
   .bounds > div {
     min-width: 0;
   }
+}
+
+.toolbar,
+.pager {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 14px;
+}
+.toolbar {
+  padding: 12px 18px;
+  background: #f7faf6;
+  border-bottom: 1px solid #dde7dd;
+}
+.toolbar input {
+  min-width: 0;
+  width: 100px;
+  padding: 7px 10px;
+  border-radius: 6px;
+}
+#find-term {
+  flex: 1 1 154px;
+}
+#scan-status {
+  margin-top: 12px;
+  border-radius: 10px;
+}
+#scan-progress {
+  accent-color: #1c5944;
+  flex: 1 1 120px;
+  min-width: 100px;
+}
+.pager button {
+  font-size: 20px;
+  color: #245641;
+  border: 1px solid #c7d8ca;
+  background: #fff;
+  border-radius: 6px;
+  width: 32px;
+  height: 32px;
+  line-height: 1;
+}
+.pager button:disabled {
+  cursor: default;
+  opacity: 0.35;
+}
+#hit-range,
+#line-range {
+  font-variant-numeric: tabular-nums;
+}
+#line-nav .pager {
+  margin-right: auto;
+}
+.toolbar .light-btn {
+  padding: 7px 12px;
+}
+#file-list {
+  max-height: 410px;
+  overflow: auto;
+}
+.scan-note {
+  margin: 12px 0;
+  background: #e6f1e8;
+  border-left: 3px solid #337258;
+  padding: 12px 16px;
+  font-size: 14px;
+  line-height: 1.55;
+}
+.form-actions {
+  flex-wrap: wrap;
+}
+.finding,
+.output-title h2,
+#diff-file,
+#files-preview {
+  overflow-wrap: anywhere;
 }

@@ -5,7 +5,10 @@ import { github, bounded } from '../src/service.mjs';
 import { commentText } from '../src/repository.mjs';
 
 const rootDir = fileURLToPath(new URL('../', import.meta.url));
-const engine = readFileSync(resolve(rootDir, 'src/engine.mjs'), 'utf8')
+const engine = ['src/flow.mjs', 'src/engine.mjs']
+  .map((path) => readFileSync(resolve(rootDir, path), 'utf8').replaceAll('\r\n', '\n'))
+  .join('\n')
+  .replace(/^import .*$/gm, '')
   .split('export function modelInput')[0]
   .replace(/^export /gm, '');
 async function runAction() {
@@ -124,7 +127,7 @@ const yaml =
   header +
   body
     .split('\n')
-    .map((l) => '          ' + l)
+    .map((l) => (l ? '          ' + l : ''))
     .join('\n') +
   '\n' +
   `          REVIEWDESK_SCRIPT

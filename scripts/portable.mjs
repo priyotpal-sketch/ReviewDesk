@@ -55,7 +55,12 @@ function makePortableFetch(api, db) {
 
 const js = [
   '"use strict";',
+  bundle('src/flow.mjs'),
   bundle('src/engine.mjs'),
+  bundle('src/stream.mjs'),
+  'const scanWorkerText=' +
+    JSON.stringify(['src/flow.mjs', 'src/engine.mjs', 'src/stream.mjs'].map(bundle).join('\n')) +
+    ';',
   bundle('src/insights.mjs'),
   bundle('src/repository.mjs'),
   bundle('src/service.mjs'),

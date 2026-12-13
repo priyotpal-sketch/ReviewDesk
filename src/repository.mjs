@@ -1,4 +1,4 @@
-import { ReviewError, pullRef } from './engine.mjs';
+import { ReviewError, pullRef, MAX_DIFF } from './engine.mjs';
 import { repositoryRef, supportedPath, projectFiles } from './insights.mjs';
 import { bounded } from './service.mjs';
 
@@ -31,15 +31,19 @@ export async function repositorySnapshot(url, net) {
   const tree = await repoJSON(net, repo + '/git/trees/' + treeSha + '?recursive=1', 5500000);
   const candidates = tree.tree.filter((t) => t.type === 'blob' && supportedPath(t.path));
   const ranked = candidates
-    .filter((t) => t.size > 0 && t.size <= 90000 && /^[a-f0-9]{40}$/i.test(t.sha))
+    .filter((t) => t.size > 0 && t.size <= MAX_DIFF && /^[a-f0-9]{40}$/i.test(t.sha))
     .sort(
       (a, b) =>
         Number(/(?:test|spec)/.test(a.path)) - Number(/(?:test|spec)/.test(b.path)) ||
         a.size - b.size,
     );
   const entries = [];
-  for (const item of ranked.slice(0, 12)) {
-    const blob = await repoJSON(net, repo + '/git/blobs/' + item.sha, 180000);
+  let bytes = 0;
+  for (const item of ranked) {
+    if (entries.length >= 32) break;
+    if (bytes + item.size > MAX_DIFF) continue;
+    bytes += item.size;
+    const blob = await repoJSON(net, repo + '/git/blobs/' + item.sha, 4 * 1024 * 1024);
     if (blob.encoding !== 'base64') continue;
     const binary = atob(blob.content.replace(/\s/g, ''));
     entries.push({

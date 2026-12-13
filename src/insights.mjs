@@ -1,10 +1,11 @@
+import { codeMask } from './flow.mjs';
 import { ReviewError, MAX_DIFF } from './engine.mjs';
 
 // Analyse visible control flow only. Two sequential loops are not nested.
 export function analyseFile(file) {
   const python = /\.py$/i.test(file.path);
-  const lines = file.rows.filter((r) => r.kind !== '-').map((r) => r.text.slice(0, 4096));
-  const code = lines.join('\n').replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' '));
+  const mask = codeMask(python);
+  const lines = file.rows.filter((r) => r.kind !== '-').map((r) => mask(r.text));
   const scopes = [];
   let level = 0,
     depth = 0,
@@ -18,11 +19,7 @@ export function analyseFile(file) {
   let combinedLog = false,
     collect = false,
     hasWhile = false;
-  const flattened = code
-    .split('\n')
-    .map((line) =>
-      line.replace(/"[^"\n]*"|'[^'\n]*'/g, '').replace(python ? /#.*$/ : /\/\/.*$/, ''),
-    );
+  const flattened = lines;
   const tokens = python ? flattened : flattened.flatMap((line) => line.split(/(?=[{}])|(?<=[{}])/));
   let pending = false;
   for (const segment of tokens) {
@@ -41,9 +38,11 @@ export function analyseFile(file) {
       pending = false;
       continue;
     }
-    const signature = s.match(
-      /(?:\b(?:def|function)\s+|^(?:[\w:<>,*&]+\s+)+)(\w+)\s*\([^;]*?\)\s*(?:->[^:]+)?\s*:?\s*$/,
-    );
+    const signature =
+      s.length < 2048 &&
+      s.match(
+        /(?:\b(?:def|function)\s+|^(?:[\w:<>,*&]+\s+)+)(\w+)\s*\([^;]*?\)\s*(?:->[^:]+)?\s*:?\s*$/,
+      );
     if (signature && !/^(?:return|if|while|for|throw)\b/.test(s)) {
       recursiveName = signature[1];
     } else if (recursiveName) {
@@ -121,7 +120,7 @@ export function analyseFile(file) {
     time = 'Unknown';
     reason = 'The patch only shows removals.';
   }
-  const space = recursive
+  let space = recursive
     ? 'Call stack'
     : allocation || collect
       ? 'O(n) possible'
@@ -133,7 +132,27 @@ export function analyseFile(file) {
   const tips = [];
   if (sortDepth)
     tips.push('If the collection stays unchanged during the loop, sort it once before iterating.');
-  if (depth >= 2)
+  const queries =
+    combinedLog &&
+    depth === 2 &&
+    !recursive &&
+    !hasSort &&
+    lines.some((s) => /\bqueries\b/.test(s)) &&
+    lines.some((s) => /\b(?:mid|middle)\b/.test(s));
+  if (queries) {
+    time = 'O(q log n)';
+    if (
+      collect &&
+      lines.filter((s) => /\b(?:vector|deque|map|set)\s*</.test(s) && !/[(&]/.test(s)).length <= 1
+    )
+      space = 'O(1) + output';
+    reason =
+      'Assuming correct bounds and sorted input, q queries each halve a search range of n items. Two successive searches per query add a constant factor. The output may grow to O(q).';
+    tips.push(
+      'For sorted input, std::equal_range returns both boundaries. Subtract its iterators to count matches, including the zero-match case.',
+    );
+  }
+  if (depth >= 2 && !combinedLog)
     tips.push(
       'For repeated membership checks, build a set or map once. A pair search can often use a complement lookup.',
     );
@@ -145,7 +164,7 @@ export function analyseFile(file) {
     tips.push(
       'If the same subproblem occurs repeatedly, cache its result and account for the extra memory.',
     );
-  if (allocation)
+  if (allocation && !queries)
     tips.push(
       'If you only need a sum or count, accumulate the answer while traversing instead of creating a second collection.',
     );
@@ -167,6 +186,21 @@ export function testCases(file) {
     /\b(?:vector|array|list|nums|scores|arr|items|values|numbers)\b|\[\s*\w+\s*\]/i.test(visible);
   const lookup = /\b(?:binary_?search|search|target|findIndex)\b/i.test(visible);
   const sort = /\b(?:sort|sorted)\s*\(/.test(visible);
+  if (
+    lookup &&
+    /\bfirst\b/.test(visible) &&
+    /\blast\b/.test(visible) &&
+    /\bcount\b/.test(visible)
+  ) {
+    add(
+      'Duplicate run',
+      '[1, 2, 2, 2, 3], target = 2',
+      'For inclusive zero-based indices, expect first 1, last 3 and count 3.',
+    );
+    add('Single match', '[7], target = 7', 'Both endpoints are 0. Count 1 item.');
+    add('Above the maximum', '[1, 2], target = 3', 'No match. Count 0 without reading index 2.');
+    add('No queries', 'queries = []', 'Return no results and perform no lookups.');
+  }
   if (lookup) {
     add(
       'Absent target',
@@ -295,8 +329,7 @@ export function supportedPath(path) {
 export function projectFiles(entries) {
   if (!Array.isArray(entries) || entries.length > 40)
     throw new ReviewError('Select up to 40 source files.');
-  let lines = 0,
-    chars = 0;
+  let chars = 0;
   const files = [],
     seen = new Set();
   for (const item of entries) {
@@ -309,7 +342,8 @@ export function projectFiles(entries) {
     )
       continue;
     const content = item.code.replace(/\r\n?/g, '\n').replace(/\n$/, '').split('\n');
-    if (lines + content.length > 2000 || chars + item.code.length > MAX_DIFF) continue;
+    if (chars + item.code.length > MAX_DIFF)
+      throw new ReviewError('Select Local files for a streaming review.', 413);
     const file = {
       path: item.path,
       added: content.length,
@@ -317,14 +351,10 @@ export function projectFiles(entries) {
       rows: content.map((text, i) => ({ kind: '+', line: i + 1, old: null, text })),
     };
     seen.add(item.path);
-    lines += content.length;
     chars += item.code.length;
     files.push(file);
   }
-  if (!files.length)
-    throw new ReviewError(
-      'Choose smaller source files. The total limit is 2,000 lines or 120,000 characters.',
-    );
+  if (!files.length) throw new ReviewError('Choose nonempty source files in a supported language.');
   return files;
 }
 export function localAnswer(question, doc, index) {

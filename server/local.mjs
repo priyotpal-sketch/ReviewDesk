@@ -46,6 +46,8 @@ const files = {
   '/ui.js': ['ui.js', 'text/javascript'],
   '/theme.css': ['theme.css', 'text/css'],
   '/icon.svg': ['icon.svg', 'image/svg+xml'],
+  '/stream.mjs': ['../src/stream.mjs', 'text/javascript'],
+  '/flow.mjs': ['../src/flow.mjs', 'text/javascript'],
   '/engine.mjs': ['../src/engine.mjs', 'text/javascript'],
 };
 export function makeServer({ db, net = fetch, ollama = null, sql = null, settings = {} }) {

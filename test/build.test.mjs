@@ -54,3 +54,21 @@ test('built Worker serves assets and requires a verified visitor for review endp
   assert.equal((await get('/api/reviews')).status, 401);
   assert.equal((await get('/api/reviews', { 'oai-authenticated-user-id': 'unit' })).status, 200);
 });
+
+test('embedded standalone worker scans late defects and retains page access without imports', async () => {
+  const core = source.split('const offlineFetch = makePortableFetch')[0];
+  const workerText = new Function(core + '\nreturn scanWorkerText;')();
+  assert.doesNotMatch(workerText, /^import /m);
+  const messages = [];
+  class WorkerGlobalScope {}
+  const self = new WorkerGlobalScope();
+  self.postMessage = (msg) => messages.push(structuredClone(msg));
+  new Function('WorkerGlobalScope', 'self', workerText)(WorkerGlobalScope, self);
+  const file = new Blob(['sum++;\n'.repeat(6100) + 'if(x=1) return;']);
+  await self.onmessage({ data: { kind: 'files', entries: [{ file, path: 'x.cpp' }] } });
+  const { result } = messages.at(-1);
+  assert.equal(result.findings[0].line, 6101);
+  assert.equal(messages.at(-2).stats.scanned, 6101);
+  const page = new Function(core + '\nreturn readPage;')();
+  assert.equal((await page(result.files[0], 38)).at(-1).line, 6101);
+});

@@ -36,6 +36,379 @@ jobs:
           node --input-type=module <<'REVIEWDESK_SCRIPT'
           import {readFileSync,appendFileSync} from 'node:fs';
           import {createHash} from 'node:crypto';
+          // Keep lexical and control-flow state across lines. Each file and each gap
+          // between diff hunks starts with fresh state. Source text is never executed.
+          function codeMask(python) {
+            let close = '',
+              comment = false;
+            return (s) => {
+              let result = '',
+                start = 0;
+              for (let i = 0; i < s.length; ) {
+                if (close) {
+                  if (!comment && s[i] === '\\') {
+                    i += 2;
+                    continue;
+                  }
+                  if (s.startsWith(close, i)) {
+                    i += close.length;
+                    close = '';
+                    comment = false;
+                    start = i;
+                  } else i++;
+                  continue;
+                }
+                if (python ? s[i] === '#' : s.startsWith('//', i)) return result + s.slice(start, i);
+                if (!python && s.startsWith('/*', i)) {
+                  close = '*/';
+                  comment = true;
+                } else if (s[i] === '"' || s[i] === "'" || (!python && s.charCodeAt(i) === 96)) {
+                  // C++ digit separators are not character literals.
+                  if (s[i] === "'" && /\d/.test(s[i - 1]) && /\d/.test(s[i + 1])) {
+                    i++;
+                    continue;
+                  }
+                  close = python && s.startsWith(s[i].repeat(3), i) ? s[i].repeat(3) : s[i];
+                } else {
+                  i++;
+                  continue;
+                }
+                result += s.slice(start, i) + (comment ? ' ' : ' __literal__ ');
+                i += comment ? 2 : close.length;
+              }
+              if (!close) return result + s.slice(start);
+              if (close.length === 1 && close.charCodeAt(0) !== 96 && !s.endsWith('\\')) close = '';
+              return result;
+            };
+          }
+
+          function edgeName(s) {
+            const name = s.toLowerCase().replaceAll('_', '');
+            if (
+              /^(?:first|leftmost|lower|start)(?:occurrence|occurence|occ|index|idx|pos|position|match|bound)?$/.test(
+                name,
+              )
+            )
+              return 'first';
+            if (
+              /^(?:last|rightmost|upper|end)(?:occurrence|occurence|occ|index|idx|pos|position|match|bound)?$/.test(
+                name,
+              )
+            )
+              return 'last';
+          }
+
+          // A small abstract interpreter for braced C/C++ searches. Facts describe a
+          // container length, a midpoint, or a confirmed inclusive match. Unknown
+          // assignments, scope exits and unrelated loops invalidate the relevant facts.
+          function flowTracker(report) {
+            const frame = () => ({
+              sizes: new Map(),
+              hits: new Map(),
+              vectors: new Map(),
+              integers: new Map(),
+            });
+            const stack = [frame()];
+            let parts = '',
+              begin = null,
+              added = null,
+              parentheses = 0,
+              pending = null;
+            const lookup = (table, key) => {
+              for (let i = stack.length - 1; i >= 0; i--) {
+                if (stack[i][table].has(key)) return stack[i][table].get(key);
+              }
+            };
+            const remember = (table, key, value) => {
+              const map = stack.at(-1)[table];
+              if (map.size >= 512 && !map.has(key)) map.delete(map.keys().next().value);
+              map.set(key, value);
+            };
+            function statement(s, row, brace) {
+              const parent = stack.at(-1);
+              let loop = parent.loop,
+                match = parent.match;
+              const test = /^(?:else\s+)?(while|if|for)\s*\(([\s\S]*)\)$/.exec(s);
+              if (test) {
+                match = null;
+                const [, kind, cond] = test;
+                if (kind === 'while' || kind === 'for') {
+                  loop = null;
+                  const range = /^\s*(\w+)\s*<=\s*(\w+)\s*$/.exec(cond);
+                  if (range) {
+                    const [, lo, hi] = range;
+                    loop = { lo, hi, limit: lookup('sizes', hi), test: row };
+                  }
+                } else if (loop?.mid && /==/.test(cond)) {
+                  // Only a comparison against the element at this midpoint indicates a match.
+                  for (const a of cond.matchAll(/\b(\w+)\s*(?:\[\s*(\w+)\s*\]|\.at\s*\(\s*(\w+)\s*\))/g)) {
+                    if ((a[2] || a[3]) === loop.mid) match = { container: a[1] };
+                  }
+                }
+                pending = { loop, match };
+              }
+              if (loop?.mid && loop.limit) {
+                for (const a of s.matchAll(/\b(\w+)\s*(?:\[\s*(\w+)\s*\]|\.at\s*\(\s*(\w+)\s*\))/g)) {
+                  if (a[1] !== loop.limit.container || (a[2] || a[3]) !== loop.mid) continue;
+                  const init = loop.limit.row;
+                  const anchor = [init, loop.test, loop.midRow, row].find((r) => r.kind === '+');
+                  if (anchor)
+                    report(
+                      anchor,
+                      'Inclusive search starts one position too far',
+                      'Line ' +
+                        init.line +
+                        ' sets ' +
+                        loop.hi +
+                        ' to the length of ' +
+                        a[1] +
+                        '. The loop on line ' +
+                        loop.test.line +
+                        ' includes that endpoint and line ' +
+                        row.line +
+                        ' reads it through ' +
+                        loop.mid +
+                        '. Try an empty array or a target above the maximum. Use a signed last index of size − 1 or a consistent half-open range.',
+                    );
+                  loop.limit = null;
+                }
+              }
+              if (!test && !brace && s) {
+                // Track empty vectors until an operation could change their size.
+                const declaration = /^(?:std::)?vector\s*<[^;]+>\s*(\w+)$/.exec(s);
+                if (declaration) remember('vectors', declaration[1], { empty: true });
+                for (const op of s.matchAll(/\b(\w+)\s*(?:\.\s*(\w+)\s*\(|(\[)|=(?!=))/g)) {
+                  const state = lookup('vectors', op[1]);
+                  if (!state?.empty) continue;
+                  if (op[2] === 'reserve') state.reservedAt = row.line;
+                  else if (op[3] || op[2] === 'at') {
+                    if (state.reservedAt)
+                      report(
+                        row,
+                        'Reserve does not create elements',
+                        'Line ' +
+                          state.reservedAt +
+                          ' only reserves capacity. ' +
+                          op[1] +
+                          ' is still empty. Resize it before indexed writes or use push_back to append each value.',
+                      );
+                  } else if (!['size', 'capacity', 'empty', 'begin', 'end'].includes(op[2]))
+                    state.empty = false;
+                }
+                if (/^(?:const\s+)?(?:int|short|int32_t)\s+/.test(s)) {
+                  for (const d of s.replace(/^(?:const\s+)?\w+\s+/, '').split(',')) {
+                    const name = /^\s*(\w+)(?:\s*=|$)/.exec(d)?.[1];
+                    if (name) remember('integers', name, true);
+                  }
+                }
+                const product = /^(?:const\s+)?(?:long long|int64_t)\s+\w+\s*=\s*(\w+)\s*\*\s*(\w+)$/.exec(s);
+                if (product && lookup('integers', product[1]) && lookup('integers', product[2]))
+                  report(
+                    row,
+                    'Widen before multiplication',
+                    'Both factors have narrow integer types. The product may overflow before assignment. Promote the first operand, for example 1LL * ' +
+                      product[1] +
+                      ' * ' +
+                      product[2] +
+                      '.',
+                  );
+                const mutate = /^(?:(?:--|\+\+)\s*(\w+)|(\w+)\s*(?:--|\+\+|[-+*/]=))/.exec(s);
+                if (mutate) remember('sizes', mutate[1] || mutate[2], null);
+              }
+              if (!test && !brace) {
+                for (const m of s.matchAll(/\b(\w+)\s*=(?!=)\s*([^,;]+)/g)) {
+                  const name = m[1],
+                    rhs = m[2].trim(),
+                    expr = rhs.replace(/\s/g, '');
+                  const length =
+                    /^(?:(?:static_cast<[^>]+>|int|long|size_t)\()?(?:\(int\))?(\w+)\.(?:size|length)\(\)\)?$/.exec(
+                      expr,
+                    );
+                  const alias = length ? length[1] : lookup('sizes', expr)?.container;
+                  remember('sizes', name, alias ? { container: alias, row } : null);
+                  const diff = /^(\w+)-(\w+)$/.exec(expr);
+                  if (
+                    diff &&
+                    /^(?:cnt|count|len|length|freq|frequency|occurrences|total|size|numMatches)$/i.test(name)
+                  ) {
+                    const end = lookup('hits', diff[1]),
+                      start = lookup('hits', diff[2]);
+                    if (end?.side === 'last' && start?.side === 'first' && end.container === start.container)
+                      report(
+                        row,
+                        'Count both inclusive endpoints',
+                        'The matches on lines ' +
+                          start.line +
+                          ' and ' +
+                          end.line +
+                          ' are inclusive indices. A single match gives 0 with this subtraction. After checking for a missing match, use ' +
+                          diff[1] +
+                          ' - ' +
+                          diff[2] +
+                          ' + 1.',
+                      );
+                  }
+                  if (!loop) continue;
+                  const { lo, hi } = loop;
+                  if (
+                    [
+                      '(' + lo + '+' + hi + ')/2',
+                      '(' + hi + '+' + lo + ')/2',
+                      lo + '+(' + hi + '-' + lo + ')/2',
+                      'std::midpoint(' + lo + ',' + hi + ')',
+                      '(' + lo + '+' + hi + ')>>1',
+                    ].includes(expr)
+                  ) {
+                    loop.mid = name;
+                    loop.midRow = row;
+                    continue;
+                  }
+                  if (!loop.mid) continue;
+                  if (name === lo || name === hi) {
+                    if (expr === loop.mid)
+                      report(
+                        row,
+                        'Make progress in the inclusive search',
+                        'When ' +
+                          lo +
+                          ' equals ' +
+                          hi +
+                          ', assigning ' +
+                          name +
+                          ' = ' +
+                          loop.mid +
+                          ' can repeat the same interval. After ruling out the midpoint, move past it or exit the loop.',
+                      );
+                    if (
+                      match?.side &&
+                      (match.side === 'first'
+                        ? name === lo && expr === loop.mid + '+1'
+                        : name === hi && expr === loop.mid + '-1')
+                    ) {
+                      const first = match.side === 'first';
+                      report(
+                        row,
+                        'Search ' + (first ? 'left for the first' : 'right for the last') + ' match',
+                        'Line ' +
+                          match.line +
+                          ' records ' +
+                          match.name +
+                          '. This update discards possible ' +
+                          (first ? 'earlier' : 'later') +
+                          ' matches. For [2, 2, 2] the expected index is ' +
+                          (first ? '0' : '2') +
+                          '. Continue with ' +
+                          (first ? hi + ' = ' + loop.mid + ' - 1' : lo + ' = ' + loop.mid + ' + 1') +
+                          '.',
+                      );
+                    }
+                    if (!loop.midRow || name === hi) loop.limit = null;
+                  } else if (match && expr === loop.mid && edgeName(name)) {
+                    Object.assign(match, { side: edgeName(name), name, line: row.line });
+                    // Match results outlive the loop, but not the enclosing function.
+                    let owner = stack.length - 1;
+                    while (owner > 0 && stack[owner].loop === loop) owner--;
+                    stack[owner].hits.set(name, {
+                      side: match.side,
+                      container: match.container,
+                      line: row.line,
+                    });
+                  }
+                }
+              }
+              if (brace) {
+                if (stack.length < 1024) stack.push({ ...frame(), ...(pending || { loop, match }) });
+                pending = null;
+              } else if (!test) pending = null;
+            }
+            return (text, row) => {
+              if (/^\s*#/.test(text)) return;
+              for (const part of text.split(/([(){};])/)) {
+                const x = part.trim();
+                if (!x) continue;
+                if (x === '}') {
+                  if (stack.length > 1) stack.pop();
+                  parts = '';
+                  pending = null;
+                  begin = added = null;
+                  parentheses = 0;
+                  continue;
+                }
+                if (x === '(') parentheses++;
+                if (x === ')') parentheses = Math.max(0, parentheses - 1);
+                const brace = x === '{',
+                  boundary = brace || (x === ';' && !parentheses);
+                if (!boundary) {
+                  begin ??= row;
+                  if (row.kind === '+') added ??= row;
+                  parts = (parts + ' ' + x).slice(-8192);
+                }
+                if (
+                  boundary ||
+                  (x === ')' && !parentheses && /^\s*(?:else\s+)?(?:while|if|for)\s*\(/.test(parts))
+                ) {
+                  statement(parts.trim(), added || begin || row, brace);
+                  parts = '';
+                  begin = added = null;
+                }
+              }
+            };
+          }
+
+          function scanner(path, rules, emit) {
+            const python = /\.py$/i.test(path),
+              cpp = /\.(?:c|cpp|cxx|cc|hpp|h)$/i.test(path);
+            const active = rules.filter((rule) => rule.ext.test(path));
+            let mask,
+              track,
+              previous,
+              tail = '',
+              lastTitles;
+            function report(row, title, detail, severity = 'warning') {
+              if (row.kind !== '+') return;
+              if (!lastTitles.has(row.line)) lastTitles.set(row.line, new Set());
+              const seen = lastTitles.get(row.line);
+              if (seen.has(title)) return;
+              seen.add(title);
+              emit({ file: path, line: row.line, severity, title, detail, source: 'Rule' });
+            }
+            return (row) => {
+              if (row.kind === '-') return;
+              if (!mask || row.line !== previous + 1) {
+                mask = codeMask(python);
+                track = cpp ? flowTracker(report) : null;
+                tail = '';
+              }
+              previous = row.line;
+              lastTitles = new Map();
+              const code = mask(row.text);
+              if (!code.trim()) return;
+              // Use overlapping windows for regular expressions on minified lines.
+              const joined = tail ? tail + ' ' + code : code;
+              if (row.kind === '+') {
+                for (let at = 0; at < joined.length; at += 4096) {
+                  const piece = joined.slice(at, at + 5120);
+                  for (const rule of active) {
+                    const found = rule.re.exec(piece);
+                    if (tail && at === 0 && rule.re.test(code.slice(0, 5120)))
+                      report(row, rule.title, rule.detail, rule.severity);
+                    if (found && at + found.index + found[0].length > tail.length)
+                      report(row, rule.title, rule.detail, rule.severity);
+                  }
+                }
+              }
+              if (track) track(code, row);
+              const last = joined.slice(-1024).split(/[{}]/).at(-1).trim();
+              tail =
+                last &&
+                !last.endsWith(';') &&
+                (last.lastIndexOf('(') > last.lastIndexOf(')') || /[=,+*/-]$/.test(last))
+                  ? last
+                  : '';
+            };
+          }
+
+
           const sample = `diff --git a/src/scores.js b/src/scores.js
           --- a/src/scores.js
           +++ b/src/scores.js
@@ -56,14 +429,14 @@ jobs:
                cache[key] = True
           +    return cache
           `;
-          
+
           class ReviewError extends Error {
             constructor(message, status = 400) {
               super(message);
               this.status = status;
             }
           }
-          const MAX_DIFF = 120000;
+          const MAX_DIFF = 2 * 1024 * 1024;
           function pullRef(s) {
             const m =
               typeof s === 'string' &&
@@ -87,17 +460,21 @@ jobs:
                 'This diff is too large. Review one file or a smaller change at a time.',
                 413,
               );
+            const parser = diffReader((f, row) => f.rows.push(row));
+            for (const s of diff.split(/\r\n?|\n/)) parser.write(s);
+            return parser.finish();
+          }
+          function diffReader(onRow, maxFiles = 1000) {
             const files = [];
             let f = null,
               h = null,
               nextName = '',
-              budget = 0,
               oldLeft = 0,
               newLeft = 0;
-            for (const s of diff.replace(/\r\n?/g, '\n').split('\n')) {
+            function write(s) {
               if (h && (oldLeft || newLeft)) {
                 const k = s[0];
-                if (k === '\\') continue;
+                if (k === '\\') return;
                 if (k === '+' || k === '-' || k === ' ') {
                   if ((k !== '+' && !oldLeft) || (k !== '-' && !newLeft))
                     throw new ReviewError('A diff hunk has an inconsistent line count.');
@@ -109,15 +486,10 @@ jobs:
                   };
                   if (k !== '-') newLeft--;
                   if (k !== '+') oldLeft--;
-                  f.rows.push(row);
+                  onRow(f, row);
                   if (k === '+') f.added++;
                   if (k === '-') f.removed++;
-                  if (++budget > 2000)
-                    throw new ReviewError(
-                      'This review supports up to 2,000 diff lines. Split the change and try again.',
-                      413,
-                    );
-                  continue;
+                  return;
                 }
                 throw new ReviewError('A diff hunk ended early. Copy the full hunk and try again.');
               }
@@ -125,13 +497,13 @@ jobs:
                 f = null;
                 nextName = '';
                 h = null;
-                continue;
+                return;
               }
               if (s.startsWith('--- ')) {
                 nextName = s.slice(4).split('\t')[0].replace(/^a\//, '');
                 f = null;
                 h = null;
-                continue;
+                return;
               }
               if (s.startsWith('+++ ')) {
                 let name = s.slice(4).split('\t')[0].replace(/^b\//, '');
@@ -139,8 +511,8 @@ jobs:
                 if (!name || name.length > 400) throw new ReviewError('A valid file path is required.');
                 f = { path: name, rows: [], added: 0, removed: 0 };
                 files.push(f);
-                if (files.length > 40) throw new ReviewError('Review up to 40 files at a time.', 413);
-                continue;
+                if (files.length > maxFiles) throw new ReviewError('Too many files for a saved review.', 413);
+                return;
               }
               const m = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(s);
               if (m && f) {
@@ -155,15 +527,18 @@ jobs:
                 newLeft = m[4] === undefined ? 1 : +m[4];
               }
             }
-            if (oldLeft || newLeft)
-              throw new ReviewError('A diff hunk is incomplete. Copy all of its lines and try again.');
-            if (new Set(files.map((f) => f.path)).size !== files.length)
-              throw new ReviewError('A file occurs twice. Provide one unified diff per file.');
-            if (!files.some((f) => f.added || f.removed))
-              throw new ReviewError(
-                'No reviewable text changes found. Include the --- and +++ headers and at least one @@ hunk.',
-              );
-            return files;
+            function finish() {
+              if (oldLeft || newLeft)
+                throw new ReviewError('A diff hunk is incomplete. Copy all of its lines and try again.');
+              if (new Set(files.map((f) => f.path)).size !== files.length)
+                throw new ReviewError('A file occurs twice. Provide one unified diff per file.');
+              if (!files.some((f) => f.added || f.removed))
+                throw new ReviewError(
+                  'No reviewable text changes found. Include the --- and +++ headers and at least one @@ hunk.',
+                );
+              return files;
+            }
+            return { write, finish };
           }
           function snippetDiff(code, language) {
             const extensions = new Map([
@@ -177,7 +552,6 @@ jobs:
             if (typeof code !== 'string' || !code.trim())
               throw new ReviewError('Paste some code before running a review.');
             const lines = code.replace(/\r\n?/g, '\n').replace(/\n$/, '').split('\n');
-            if (lines.length > 2000) throw new ReviewError('Paste at most 2,000 lines of code.', 413);
             const file = 'snippet.' + extensions.get(language);
             return (
               '--- /dev/null\n+++ b/' +
@@ -191,8 +565,104 @@ jobs:
           }
           const rules = [
             {
+              ext: /\.(?:cpp|cxx|cc|hpp|h)$/i,
+              re: /\b(?:long\s+long|int64_t|double|float)\s+\w+\s*=\s*(?:std::)?accumulate\s*\([^,;]+,[^,;]+,\s*0\s*[,)]/,
+              severity: 'warning',
+              title: 'Use a wider initial sum',
+              detail:
+                'std::accumulate uses the initial value’s type for intermediate sums. Use 0LL for a wide integer sum or 0.0 for floating-point input.',
+            },
+            {
+              ext: /\.(?:cpp|cxx|cc|hpp|h)$/i,
+              re: /\b(?:sort|stable_sort)\s*\([^;]*?\[\s*[&=]?\s*\]\s*\([^;]*?\)\s*\{\s*return\s+[\w.]+\s*(?:<=|>=)\s*[\w.]+\s*;/,
+              severity: 'warning',
+              title: 'Use a strict sort comparator',
+              detail:
+                'Equal elements compare true with this predicate. A sort comparator must return false when comparing an item with itself. Use < or > and test two equal keys.',
+            },
+            {
+              ext: /\.py$/i,
+              re: /\[\s*\[[^\]]*\]\s*(?:\*\s*\w+)?\s*\]\s*\*\s*[A-Za-z_1-9]/,
+              severity: 'warning',
+              title: 'Create independent matrix rows',
+              detail:
+                'Repeating the outer list copies references to a single row. Use a comprehension such as [[0] * cols for _ in range(rows)] and update one cell to check the other rows.',
+            },
+            {
+              ext: /\.[cm]?[jt]sx?$/i,
+              re: /\.(?:filter|some|every|find|findIndex)\s*\(\s*async\b/,
+              severity: 'warning',
+              title: 'Resolve the predicate before testing it',
+              detail:
+                'This method treats a returned Promise as truthy. Resolve the checks with Promise.all and evaluate their Boolean results, or iterate with await.',
+            },
+            {
+              ext: /\.[cm]?[jt]sx?$/i,
+              re: /\bif\s*\(\s*!?\s*\w+\.indexOf\s*\([^()]*\)\s*\)/,
+              severity: 'warning',
+              title: 'Check the index explicitly',
+              detail:
+                'An index of 0 is falsy while a missing item gives −1, which is truthy. Use includes or compare the index to −1.',
+            },
+            {
+              ext: /\.(?:c|cpp|cxx|cc|hpp|h|py|[cm]?[jt]sx?)$/i,
+              re: /(?:\/|%)=?\s*0(?:[uUlL]+)?(?=\s*(?:[,;)}\]]|$))/,
+              title: 'Check the zero divisor',
+              severity: 'warning',
+              detail:
+                'Division or remainder by zero can throw, produce an invalid number or have undefined behavior. Check the denominator and define the zero case.',
+            },
+            {
+              ext: /\.(?:c|cpp|cxx|cc|hpp|h|[cm]?[jt]sx?)$/i,
+              re: /\bif\s*\((?:[^;{}()]|\([^;{}()]*\))*\)\s*;/,
+              title: 'Empty conditional body',
+              severity: 'warning',
+              detail:
+                'A semicolon closes this condition immediately. The following statement runs regardless of the test. Remove the semicolon if it belongs inside the branch.',
+            },
+            {
+              ext: /\.(?:cpp|cxx|cc|hpp|h|[cm]?[jt]sx?)$/i,
+              re: /\b([a-zA-Z_]\w*)\s*(?:\[\s*\1\.(?:size\(\)|length(?:\(\))?)\s*\]|\.at\(\s*\1\.size\(\)\s*\))/,
+              title: 'Index equals the container length',
+              severity: 'warning',
+              detail:
+                'The index immediately after the last item is out of range. Handle an empty container before using size − 1.',
+            },
+            {
+              ext: /\.(?:c|cpp|cxx|cc|hpp|h|[cm]?[jt]sx?)$/i,
+              re: /\bfor\s*\(\s*(?:\w+\s+)?(\w+)\s*=[^;]*;\s*\1\s*(?:<(?!=)|<=)[^;]*;\s*(?:--\1|\1--)\s*\)/,
+              title: 'Loop step moves away from the bound',
+              severity: 'warning',
+              detail:
+                'This loop requires a smaller index but decrements it each iteration. Check the direction and any explicit exits.',
+            },
+            {
+              ext: /\.(?:c|cpp|cxx|cc|hpp|h|py|[cm]?[jt]sx?)$/i,
+              re: /\b(?:if|while)\s*\(?\s*([A-Za-z_]\w*)\s*(?:<|>)\s*\1\s*(?:\)|:)/,
+              title: 'Strict comparison with itself',
+              severity: 'warning',
+              detail:
+                'For ordinary numeric values this test is always false. Check whether the other operand should be a different bound.',
+            },
+            {
+              ext: /\.(?:[cm]?[jt]sx?)$/i,
+              re: /\b(?:for|while)\s*\([^)]*\b\w+\s*<=\s*\w+\.length\b(?!\s*[-+])/,
+              severity: 'warning',
+              title: 'Check the upper boundary',
+              detail:
+                'The index equal to length reads past the last element. Use a strict bound for zero-based traversal.',
+            },
+            {
+              ext: /\.py$/i,
+              re: /\brange\s*\(\s*(?:0\s*,\s*)?len\(\s*\w+\s*\)\s*\+\s*1\s*\)/,
+              severity: 'note',
+              title: 'Check the extra iteration',
+              detail:
+                'This range includes the collection length. If the loop indexes the collection, remove the extra step or handle the last iteration explicitly.',
+            },
+            {
               ext: /\.(cpp|cxx|cc|hpp|h)$/i,
-              re: /\b(?:for|while)\s*\([^;)]*(?:;[^;]*)?\b(\w+)\s*<=\s*([A-Za-z_]\w*)\.(?:size|length)\(\)/,
+              re: /\b(?:for|while)\s*\([^;)]*(?:;[^;]*)?\b(\w+)\s*<=\s*([A-Za-z_]\w*)\.(?:size|length)\(\)(?!\s*[-+])/,
               severity: 'warning',
               title: 'Check the upper boundary',
               detail:
@@ -216,13 +686,13 @@ jobs:
             },
             {
               ext: /\.(c|cpp|cxx|cc|hpp|h)$/i,
-              re: /\bif\s*\(\s*[a-zA-Z_]\w*\s*=\s*[-+]?\d+\s*\)/,
+              re: /\b(?:if|while)\s*\(\s*[a-zA-Z_]\w*\s*=\s*[-+]?\d+\s*\)/,
               severity: 'warning',
               title: 'Check for assignment inside the condition',
               detail:
                 'The condition overwrites a variable with a constant. If the intent is comparison, use ==. Keep assignment only if the side effect is intentional.',
             },
-          
+
             {
               ext: /\.[cm]?[jt]sx?$/i,
               re: /\.sort\(\s*\)/,
@@ -272,26 +742,21 @@ jobs:
                 'forEach does not await async callbacks. Use for...of with await for sequential work, or Promise.all with map for concurrent work.',
             },
           ];
+          function createScanner(path, emit) {
+            return scanner(path, rules, emit);
+          }
           function checks(files) {
             const out = [];
-            for (const f of files)
-              for (const r of f.rows)
-                if (r.kind === '+' && !/^\s*(?:\/\/|#|\*)/.test(r.text))
-                  for (const rule of rules) {
-                    if (r.text.length > 4096) continue;
-                    if (rule.ext.test(f.path) && rule.re.test(r.text))
-                      out.push({
-                        file: f.path,
-                        line: r.line,
-                        severity: rule.severity,
-                        title: rule.title,
-                        detail: rule.detail,
-                        source: 'Rule',
-                      });
-                  }
+            for (const f of files) {
+              const found = [];
+              const scan = createScanner(f.path, (hit) => found.push(hit));
+              for (const row of f.rows) scan(row);
+              found.sort((a, b) => a.line - b.line);
+              for (const hit of found) out.push(hit);
+            }
             return out;
           }
-          
+
           async function bounded(response, max) {
             const reader = response.body?.getReader();
             if (!reader) return '';
@@ -344,7 +809,14 @@ jobs:
               return JSON.parse(await bounded(r, max));
             };
             const meta = await get(base, 180000);
-            const items = await get(base + '/files?per_page=40', 900000);
+            const items = [];
+            let volume = 0;
+            for (let page = 1; page <= 10; page++) {
+              const batch = await get(base + '/files?per_page=100&page=' + page, 8 * 1024 * 1024);
+              items.push(...batch);
+              volume += batch.reduce((n, x) => n + (x.patch?.length || 0), 0);
+              if (batch.length < 100 || items.length >= meta.changed_files || volume >= MAX_DIFF) break;
+            }
             const verified = await get(base, 180000);
             if (
               !meta.head?.sha ||
@@ -353,8 +825,7 @@ jobs:
             )
               throw new ReviewError('The pull request changed during import. Run the review again.', 409);
             let raw = '',
-              skipped = 0,
-              count = 0;
+              skipped = 0;
             for (const f of items) {
               const patch = f.patch;
               if (typeof patch !== 'string' || !patch || !f.filename || /[\r\n\t]/.test(f.filename)) {
@@ -372,12 +843,6 @@ jobs:
                   skipped++;
                   continue;
                 }
-                const n = one[0].rows.length;
-                if (count + n > 2000) {
-                  skipped++;
-                  continue;
-                }
-                count += n;
               } catch {
                 skipped++;
                 continue;

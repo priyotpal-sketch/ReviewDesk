@@ -74,7 +74,14 @@ export async function github(url, net) {
     return JSON.parse(await bounded(r, max));
   };
   const meta = await get(base, 180000);
-  const items = await get(base + '/files?per_page=40', 900000);
+  const items = [];
+  let volume = 0;
+  for (let page = 1; page <= 10; page++) {
+    const batch = await get(base + '/files?per_page=100&page=' + page, 8 * 1024 * 1024);
+    items.push(...batch);
+    volume += batch.reduce((n, x) => n + (x.patch?.length || 0), 0);
+    if (batch.length < 100 || items.length >= meta.changed_files || volume >= MAX_DIFF) break;
+  }
   const verified = await get(base, 180000);
   if (
     !meta.head?.sha ||
@@ -83,8 +90,7 @@ export async function github(url, net) {
   )
     throw new ReviewError('The pull request changed during import. Run the review again.', 409);
   let raw = '',
-    skipped = 0,
-    count = 0;
+    skipped = 0;
   for (const f of items) {
     const patch = f.patch;
     if (typeof patch !== 'string' || !patch || !f.filename || /[\r\n\t]/.test(f.filename)) {
@@ -102,12 +108,6 @@ export async function github(url, net) {
         skipped++;
         continue;
       }
-      const n = one[0].rows.length;
-      if (count + n > 2000) {
-        skipped++;
-        continue;
-      }
-      count += n;
     } catch {
       skipped++;
       continue;
@@ -130,6 +130,36 @@ export async function github(url, net) {
     omitted,
   };
 }
+async function localModel(input, ollama, net) {
+  if (!ollama) throw new ReviewError('A local Ollama model is not configured on this server.', 503);
+  try {
+    const resp = await net('http://127.0.0.1:11434/api/chat', {
+      method: 'POST',
+      redirect: 'error',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: ollama,
+        stream: false,
+        format: 'json',
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: JSON.stringify(input) },
+        ],
+        options: { temperature: 0, num_predict: 650 },
+      }),
+      signal: AbortSignal.timeout(120000),
+    });
+    if (!resp.ok) throw Error();
+    const result = decodeModel(JSON.parse(await bounded(resp, 90000)).message?.content);
+    return { result, engine: 'Ollama · ' + ollama };
+  } catch (e) {
+    if (e instanceof ReviewError) throw e;
+    throw new ReviewError(
+      'Ollama could not complete the review. Check that it is running and the configured model is installed.',
+      503,
+    );
+  }
+}
 export async function api(req, { owner, db, net = fetch, ollama = null }) {
   try {
     if (!owner) throw new ReviewError('Sign in to access this private workspace.', 401);
@@ -149,7 +179,7 @@ export async function api(req, { owner, db, net = fetch, ollama = null }) {
     }
     const read = async () => {
       let body;
-      const raw = await bounded(req, 400000);
+      const raw = await bounded(req, 6 * 1024 * 1024);
       try {
         body = JSON.parse(raw);
       } catch {
@@ -159,6 +189,28 @@ export async function api(req, { owner, db, net = fetch, ollama = null }) {
         throw new ReviewError('An object is required.');
       return body;
     };
+    if (path === '/api/model-batch' && method === 'POST') {
+      if (!ollama) throw new ReviewError('Configure a local Ollama model first.', 503);
+      const { rows, context } = await read();
+      if (
+        !Array.isArray(rows) ||
+        !Array.isArray(context) ||
+        rows.length < 1 ||
+        rows.length > 48 ||
+        context.length > 2 ||
+        JSON.stringify({ rows, context }).length > 18000 ||
+        [...rows, ...context].some(
+          (r) =>
+            typeof r?.file !== 'string' ||
+            !Number.isSafeInteger(r.line) ||
+            typeof r.code !== 'string' ||
+            r.code.length > 440,
+        )
+      )
+        throw new ReviewError('Invalid model batch.');
+      const { result } = await localModel({ rows, context }, ollama, net);
+      return json({ findings: validateAI(result, rows) });
+    }
     if (path === '/api/account' && method === 'GET')
       return json({
         name: owner === 'this-tab' ? 'Temporary session' : 'Private account',
@@ -251,6 +303,9 @@ export async function api(req, { owner, db, net = fetch, ollama = null }) {
         findings,
         ai: null,
       };
+      // Leave headroom for additional model findings in a stored D1 row.
+      if (new TextEncoder().encode(JSON.stringify(record)).byteLength > 1500000)
+        return json({ ...record, transient: true }, 201);
       await db.put(owner, record);
       return json(record, 201);
     }
@@ -318,34 +373,7 @@ export async function api(req, { owner, db, net = fetch, ollama = null }) {
         result = b.result;
         engine = b.imported === true ? 'Imported response' : 'Browser model';
       } else {
-        if (!ollama)
-          throw new ReviewError('A local Ollama model is not configured on this server.', 503);
-        try {
-          const resp = await net('http://127.0.0.1:11434/api/chat', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              model: ollama,
-              stream: false,
-              format: 'json',
-              messages: [
-                { role: 'system', content: systemPrompt },
-                { role: 'user', content: JSON.stringify(input.rows) },
-              ],
-              options: { temperature: 0, num_predict: 650 },
-            }),
-            signal: AbortSignal.timeout(120000),
-          });
-          if (!resp.ok) throw Error();
-          result = decodeModel(JSON.parse(await bounded(resp, 90000)).message?.content);
-          engine = 'Ollama · ' + ollama;
-        } catch (e) {
-          if (e instanceof ReviewError) throw e;
-          throw new ReviewError(
-            'Ollama could not complete the review. Check that it is running and the configured model is installed.',
-            503,
-          );
-        }
+        ({ result, engine } = await localModel(input.rows, ollama, net));
       }
       const ai = validateAI(result, input.rows);
       doc.findings = [...doc.findings.filter((f) => f.source !== 'AI'), ...ai];

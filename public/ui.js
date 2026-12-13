@@ -8,7 +8,16 @@ import {
   supportedPath,
 } from '/insights.mjs';
 import { commentText } from '/repository.mjs';
-import { sample, parseDiff, checks, modelInput, decodeModel, systemPrompt } from '/engine.mjs';
+import { reviewBatches, readPage, pageFor, pagesIn } from '/stream.mjs';
+import {
+  validateAI,
+  sample,
+  parseDiff,
+  checks,
+  modelInput,
+  decodeModel,
+  systemPrompt,
+} from '/engine.mjs';
 const $ = (s) => document.querySelector(s),
   all = (s) => [...document.querySelectorAll(s)],
   esc = (v) =>
@@ -77,9 +86,10 @@ function notice(s, err = false) {
   clearTimeout(clock);
   clock = setTimeout(() => (b.hidden = true), err ? 11000 : 3500);
 }
-async function call(path, method = 'GET', data) {
+async function call(path, method = 'GET', data, signal) {
   const resp = await fetch('/api/' + path, {
     method,
+    signal,
     headers: data !== undefined ? { 'Content-Type': 'application/json' } : undefined,
     body: data === undefined ? undefined : JSON.stringify(data),
   });
@@ -98,6 +108,7 @@ function lock(on) {
     'run',
     'sample',
     'cpp-example',
+    'challenge',
     'ai-go',
     'git-tab',
     'diff-tab',
@@ -155,9 +166,86 @@ $('#cpp-example').onclick = () => {
     '}',
   ].join('\n');
 };
+$('#challenge').onclick = () => {
+  setMode('snippet');
+  $('#language').value = 'cpp';
+  $('#code-input').value =
+    '#include <array>\n#include <cstddef>\n#include <vector>\nusing namespace std;\n\nvector<array<int, 3>> searchRanges(const vector<int>& nums,\n                                   const vector<int>& queries) {\n    vector<array<int, 3>> ans;\n\n    for (size_t q = 0; q <= queries.size(); ++q) {\n        int target = queries.at(q);\n        int first = -1, last = -1;\n        int left = 0, right = static_cast<int>(nums.size());\n\n        while (left <= right) {\n            int mid = (left + right) / 2;\n            if (nums.at(mid) == target) {\n                first = mid;\n                left = mid + 1;\n            } else if (nums.at(mid) < target) {\n                left = mid + 1;\n            } else {\n                right = mid - 1;\n            }\n        }\n\n        left = 0;\n        right = static_cast<int>(nums.size()) - 1;\n\n        while (left <= right) {\n            int mid = (left + right) / 2;\n            if (nums.at(mid) == target) {\n                last = mid;\n                right = mid - 1;\n            } else if (nums.at(mid) < target) {\n                left = mid + 1;\n            } else {\n                right = mid - 1;\n            }\n        }\n\n        if (first = -1) {\n            ans.push_back({-1, -1, 0});\n            continue;\n        }\n\n        int count = last - first;\n        if (count = 0) count = 1;\n        ans.push_back({first, last, count});\n    }\n    return ans;\n}';
+};
 $('#code-tab').onclick = () => setMode('snippet');
 $('#git-tab').onclick = () => setMode('github');
 $('#diff-tab').onclick = () => setMode('diff');
+let issuePage = 0,
+  linePage = 0,
+  viewVersion = 0;
+const perPage = 20;
+function runStream(kind, entries, skipped = 0) {
+  return new Promise((resolve, reject) => {
+    const custom =
+      typeof scanWorkerText === 'string'
+        ? URL.createObjectURL(new Blob([scanWorkerText], { type: 'text/javascript' }))
+        : null;
+    const worker = new Worker(custom || '/stream.mjs', { type: 'module' });
+    function finish(error, result) {
+      worker.terminate();
+      if (custom) URL.revokeObjectURL(custom);
+      $('#scan-status').hidden = true;
+      $('#stop-scan').onclick = null;
+      if (error) reject(new Error(error));
+      else resolve(result);
+    }
+    $('#scan-status').hidden = false;
+    $('#scan-label').textContent = 'Reading source…';
+    $('#scan-progress').value = 0;
+    $('#stop-scan').onclick = () => finish('Scan cancelled. The previous review is unchanged.');
+    worker.onerror = (e) =>
+      finish(
+        e.message ||
+          'The background scanner could not start. Open the latest ReviewDesk build in a modern browser.',
+      );
+    worker.onmessage = ({ data }) => {
+      if (!data.stats) return finish(data.error, data.result);
+      const { bytes, total, scanned, count } = data.stats;
+      $('#scan-progress').value = (100 * bytes) / Math.max(1, total);
+      $('#scan-label').textContent =
+        scanned.toLocaleString() + ' lines · ' + count.toLocaleString() + ' findings';
+    };
+    worker.postMessage({ kind, entries, skipped });
+  });
+}
+async function reviewPayload(payload) {
+  const { kind, code, diff, language } = payload;
+  if (kind === 'files') {
+    if (!selection.length) throw Error('Choose at least one supported code file.');
+    if (selection.length > 40 || selection.reduce((n, x) => n + x.file.size, 0) > 96000)
+      return runStream(kind, selection, skipped);
+    const entries = await Promise.all(
+      selection.map(async (f) => ({ path: f.path, code: await f.file.text() })),
+    );
+    if (
+      entries.some((f) => f.code.split(/\r\n?|\n/, 5001).length > 5000) ||
+      entries.reduce((n, x) => n + x.code.split(/\r\n?|\n/).length, 0) > 5000
+    )
+      return runStream(kind, selection, skipped);
+    Object.assign(payload, { entries, skipped });
+  }
+  if (kind === 'snippet' || kind === 'diff') {
+    const text = code ?? diff;
+    if (
+      text.length > 96000 ||
+      text.split(/\r\n?|\n/, 5001).length > 5000 ||
+      (kind === 'diff' && (text.match(/^\+\+\+ /gm) || []).length > 40)
+    ) {
+      const ext = { cpp: 'cpp', c: 'c', javascript: 'js', typescript: 'ts', python: 'py' }[
+        language
+      ];
+      return runStream(kind, [
+        { path: kind === 'diff' ? 'review.diff' : 'snippet.' + ext, file: new Blob([text]) },
+      ]);
+    }
+  }
+  return call('reviews', 'POST', payload);
+}
 async function make(kind) {
   if (working) return;
   lock(true);
@@ -169,19 +257,13 @@ async function make(kind) {
     if (kind === 'snippet')
       Object.assign(payload, { code: $('#code-input').value, language: $('#language').value });
     if (kind === 'diff') payload.diff = $('#patch').value;
-    if (kind === 'files') {
-      if (!selection.length) throw Error('Choose at least one supported code file.');
-      payload.entries = await Promise.all(
-        selection.map(async (f) => ({ path: f.path, code: await f.file.text() })),
-      );
-      payload.skipped = skipped;
-    }
-    doc = await call('reviews', 'POST', payload);
+    doc = await reviewPayload(payload);
     activeView = 'findings';
     activeFile = 0;
     $('#filter').value = 'All findings';
     draw();
-    notice('Review saved to your history.');
+    if (doc.transient) notice('Scan complete. Export to keep a copy.');
+    else notice('Review saved to your history.');
     $('#out-title').scrollIntoView({ block: 'center' });
   } catch (e) {
     notice(e.message, true);
@@ -200,9 +282,27 @@ function draw() {
     messages = [];
     $('#chat-log').replaceChildren();
     $('#prompt-copy').hidden = true;
+    issuePage = linePage = 0;
+    $('#find-term').value = '';
+    $('#line-target').value = '';
     lastReview = doc.id;
   }
-  $('#publish-preview').hidden = doc.kind !== 'github';
+  $('#publish-preview').hidden = doc.kind !== 'github' || !!doc.transient || !!doc.sessionAI;
+  $('#all-export').hidden = !doc.allIssues;
+  $('#scan-note').hidden = !doc.transient && !doc.sessionAI;
+  $('#scan-note').textContent = doc.transient
+    ? 'Temporary review. Export before switching reviews or closing this tab. ' +
+      (doc.files[0].pages
+        ? 'Rules scanned the full input. Complexity and test suggestions use excerpts. Choose a quick model sample from the selected page or a full pass. '
+        : '') +
+      (doc.allIssues
+        ? 'The list and Markdown show the first 10,000 detections. Export JSONL for every finding.'
+        : '')
+    : '';
+
+  if (doc.sessionAI)
+    $('#scan-note').textContent +=
+      ' Full model findings are temporary. Export Markdown to keep them.';
   setView(activeView);
   $('#out-title').textContent = doc.title;
   $('#source-label').textContent = doc.id
@@ -233,7 +333,7 @@ function draw() {
       ['files', 'repository', 'snippet'].includes(doc.kind) ? 'Source lines' : 'Added lines',
       additions,
     ],
-    ['list', 'Findings', doc.findings.length],
+    ['list', 'Findings', doc.count ?? doc.findings.length],
   ];
   $('#metrics').innerHTML = data
     .map(
@@ -247,13 +347,27 @@ function draw() {
     )
     .join('');
   const type = $('#filter').value;
-  const findings = doc.findings.filter(
+  const term = $('#find-term').value.trim().toLowerCase();
+  const matches = doc.findings.filter(
     (x) =>
       type === 'All findings' ||
       (type === 'Warnings' && x.severity === 'warning') ||
       (type === 'Notes' && x.severity === 'note') ||
       (type === 'AI only' && x.source === 'AI'),
   );
+  const filtered = term
+    ? matches.filter((f) =>
+        [f.title, f.file, f.line, f.detail].join(' ').toLowerCase().includes(term),
+      )
+    : matches;
+  const start = issuePage * perPage,
+    findings = filtered.slice(start, start + perPage);
+  $('#search-tools').hidden = doc.findings.length < 6 && !term;
+  $('#hit-prev').disabled = issuePage === 0;
+  $('#hit-next').disabled = start + perPage >= filtered.length;
+  $('#hit-range').textContent = filtered.length
+    ? start + 1 + '–' + (start + findings.length) + ' of ' + filtered.length
+    : '0 matches';
   const list = $('#finding-list');
   list.innerHTML = findings.length
     ? findings
@@ -281,13 +395,13 @@ function draw() {
     : '<p class="empty">No findings match this view. Review the changed lines for anything the checks may have missed.</p>';
   list.querySelectorAll('button').forEach(
     (b) =>
-      (b.onclick = () => {
+      (b.onclick = async () => {
         const f = findings[+b.dataset.idx];
         messages = [];
         $('#chat-log').replaceChildren();
         $('#prompt-copy').hidden = true;
         activeFile = doc.files.findIndex((x) => x.path === f.file);
-        drawFiles(f.line);
+        await drawFiles(f.line);
         const row = $('.diff-row.hit');
         if (row) {
           row.scrollIntoView({ block: 'center' });
@@ -295,7 +409,7 @@ function draw() {
         }
       }),
   );
-  drawFiles();
+  drawFiles(null, linePage);
   $('#ai-copy').textContent = doc.ai
     ? doc.ai.engine +
       ' · prompt used ' +
@@ -308,10 +422,13 @@ function draw() {
       (doc.ai.discarded
         ? ' ' + doc.ai.discarded + ' unsupported or duplicate finding(s) discarded.'
         : '')
-    : 'Run an optional second pass on the added lines.';
+    : doc.transient
+      ? 'Review this page’s sample or run a full pass with a local model.'
+      : 'Choose a quick sample or review all added lines in batches.';
   $('#ai-go').textContent = doc.ai ? 'Run AI again' : 'Review with AI';
 }
-function drawFiles(hit = null) {
+async function drawFiles(hit = null, requested = 0) {
+  const version = ++viewVersion;
   $('#file-list').innerHTML = doc.files
     .map(
       (f, i) =>
@@ -345,14 +462,28 @@ function drawFiles(hit = null) {
   );
   const f = doc.files[activeFile];
   $('#diff-file').textContent = f.path;
-  $('#diff-body').innerHTML = f.rows
+  const pages = pagesIn(f);
+  const index = hit === null ? Math.max(0, Math.min(pages - 1, requested)) : pageFor(f, hit);
+  const rows = index >= 0 ? await readPage(f, index) : [];
+  if (version !== viewVersion) return;
+  if (hit !== null && !rows.some((r) => r.line === hit)) {
+    notice('This line is outside the supplied code.', true);
+    return;
+  }
+  linePage = index;
+  $('#line-nav').hidden = pages <= 1;
+  $('#line-range').textContent = 'Page ' + (index + 1) + ' of ' + pages;
+  $('#line-prev').disabled = index === 0;
+  $('#line-next').disabled = index + 1 >= pages;
+  $('#diff-body').scrollTop = 0;
+  $('#diff-body').innerHTML = rows
     .map(
       (r) =>
         '<div ' +
-        (r.kind === '+' && r.line === hit ? 'tabindex="-1" ' : '') +
+        (hit !== null && r.line === hit ? 'tabindex="-1" ' : '') +
         'class="diff-row ' +
         (r.kind === '+' ? 'add' : r.kind === '-' ? 'del' : 'ctx') +
-        (r.kind === '+' && r.line === hit ? ' hit' : '') +
+        (hit !== null && r.line === hit ? ' hit' : '') +
         '"><span class="ln">' +
         (r.old ?? '') +
         '</span><span class="ln">' +
@@ -365,7 +496,28 @@ function drawFiles(hit = null) {
     )
     .join('');
 }
-$('#filter').onchange = draw;
+$('#filter').onchange = $('#find-term').oninput = () => {
+  issuePage = 0;
+  draw();
+};
+$('#hit-prev').onclick = () => {
+  issuePage--;
+  draw();
+};
+$('#hit-next').onclick = () => {
+  issuePage++;
+  draw();
+};
+$('#line-prev').onclick = () => drawFiles(null, linePage - 1);
+$('#line-next').onclick = () => drawFiles(null, linePage + 1);
+$('#line-nav').onsubmit = async (e) => {
+  e.preventDefault();
+  await drawFiles(Number($('#line-target').value));
+  $('.diff-row.hit')?.scrollIntoView({ block: 'center' });
+};
+$('#all-export').onclick = () =>
+  saveText('reviewdesk-findings.jsonl', doc.allIssues, 'application/x-ndjson');
+
 async function nav(p) {
   const seq = ++refresh;
   page = p;
@@ -461,9 +613,35 @@ const langOpts = {
   expectedInputs: [{ type: 'text', languages: ['en'] }],
   expectedOutputs: [{ type: 'text', languages: ['en'] }],
 };
+let selectedInput;
+async function recordAI(payload, imported) {
+  if (!doc.transient)
+    return call('reviews/' + doc.id + '/ai', 'POST', { result: payload, imported });
+  const ai = validateAI(payload, selectedInput.rows);
+  const findings = doc.findings.filter((f) => f.source !== 'AI').concat(ai);
+  return {
+    ...doc,
+    findings,
+    sessionAI: false,
+    count: (doc.count ?? doc.findings.length) - doc.findings.length + findings.length,
+    ai: {
+      engine: imported ? 'Imported response' : 'Browser model',
+      reviewed: selectedInput.rows.length,
+      total: selectedInput.total,
+      discarded: payload.findings.length - ai.length,
+    },
+  };
+}
 $('#ai-go').onclick = async () => {
   if (working) return;
-  const input = modelInput(doc.files);
+  const file = doc.files[activeFile];
+  const input = (selectedInput = doc.transient
+    ? modelInput([{ ...file, rows: await readPage(file, linePage) }])
+    : modelInput(doc.files));
+  if (!input.rows.length && doc.transient && doc.files.some((f) => f.added)) {
+    notice('Select a viewer page with added lines to start the model review.', true);
+    return;
+  }
   if (!input.rows.length) {
     notice('There are no added lines to review.', true);
     return;
@@ -491,8 +669,10 @@ $('#ai-go').onclick = async () => {
   const enabled = useOllama || available !== 'unavailable';
   $('#handoff').open = !enabled;
   button.hidden = !enabled;
+  $('#model-choices').hidden = !enabled;
+  $('#model-depth').value = 'sample';
   $('#model-note').textContent = useOllama
-    ? 'The local server will send the selected changed lines to your configured Ollama model on this computer.'
+    ? 'The local server sends the selected lines to your configured Ollama model on this computer.'
     : enabled
       ? 'Your browser will process the selected lines on this device.' +
         (available !== 'available'
@@ -527,7 +707,7 @@ $('#apply-reply').onclick = async () => {
     if (!Array.isArray(payload?.findings))
       throw Error('Paste the complete JSON object with a findings array.');
     if (!doc.id) doc = await call('reviews', 'POST', { kind: 'sample' });
-    doc = await call('reviews/' + doc.id + '/ai', 'POST', { result: payload, imported: true });
+    doc = await recordAI(payload, true);
     $('#filter').value = 'All findings';
     draw();
     $('#ai-dialog').close();
@@ -548,6 +728,11 @@ $('#model-start').onclick = async () => {
   if (working) return;
   lock(true);
   $('#model-start').disabled = true;
+  const full = $('#model-depth').value === 'all';
+  const controller = new AbortController();
+  $('#model-depth').disabled = true;
+  $('#stop-model').hidden = !full;
+  $('#stop-model').onclick = () => controller.abort();
   $('#model-close').disabled = true;
   let session;
   try {
@@ -567,22 +752,73 @@ $('#model-start').onclick = async () => {
     const target = doc.id;
     draw();
     el.textContent = 'Reviewing changed lines…';
-    if (useOllama) doc = await call('reviews/' + target + '/ollama', 'POST', {});
+    if (full) {
+      const result = await reviewBatches(
+        doc.files,
+        async (batch) => {
+          if (useOllama) return call('model-batch', 'POST', batch, controller.signal);
+          const child = await session.clone();
+          try {
+            return decodeModel(
+              await child.prompt(JSON.stringify(batch), { signal: controller.signal }),
+            );
+          } finally {
+            child.destroy();
+          }
+        },
+        ({ reviewed, total, parts }) => {
+          el.textContent =
+            reviewed.toLocaleString() +
+            ' of ' +
+            total.toLocaleString() +
+            ' lines · ' +
+            parts +
+            ' batches complete';
+        },
+        controller.signal,
+      );
+      const rules = doc.findings.filter((x) => x.source !== 'AI');
+      doc = {
+        ...doc,
+        findings: rules.concat(result.findings),
+        count:
+          (doc.count ?? doc.findings.length) -
+          doc.findings.length +
+          rules.length +
+          result.findings.length,
+        ai: {
+          ...result.ai,
+          engine: useOllama ? 'Ollama · full pass' : 'Browser model · full pass',
+        },
+        sessionAI: true,
+      };
+    } else if (useOllama && !doc.transient)
+      doc = await call('reviews/' + target + '/ollama', 'POST', {});
     else {
-      const input = modelInput(doc.files);
+      const input = selectedInput;
       if (!input.rows.length) throw Error('No added lines to review.');
-      const raw = await session.prompt(JSON.stringify(input.rows));
-      doc = await call('reviews/' + target + '/ai', 'POST', { result: decodeModel(raw) });
+      const result = useOllama
+        ? await call('model-batch', 'POST', { rows: input.rows, context: [] })
+        : decodeModel(await session.prompt(JSON.stringify(input.rows)));
+      doc = await recordAI(result, false);
+      if (useOllama) doc.ai.engine = 'Ollama';
     }
+    issuePage = 0;
+    $('#find-term').value = '';
     $('#filter').value = 'All findings';
     draw();
     $('#ai-dialog').close();
     notice('AI review complete. Check each suggestion against the diff.');
   } catch (e) {
-    $('#model-progress').textContent = e.message || 'Model review failed.';
+    $('#model-progress').textContent = controller.signal.aborted
+      ? 'Stopped. Your previous review is unchanged.'
+      : e.message || 'Model review failed.';
   } finally {
     session?.destroy();
     lock(false);
+    $('#model-depth').disabled = false;
+    $('#stop-model').hidden = true;
+    $('#stop-model').onclick = null;
     $('#model-start').disabled = false;
     $('#model-close').disabled = false;
   }
@@ -601,6 +837,10 @@ $('#export').onclick = () => {
     doc.sha ? 'Head commit ' + doc.sha : '',
     '',
     doc.files.length + ' files inspected. ' + (doc.omitted || 0) + ' omitted.',
+    doc.allIssues ? 'Markdown contains 10,000 detections. Use JSONL for the complete scan.' : '',
+    doc.files[0].pages
+      ? 'Full source scanned by rules. Estimates and suggested examples below use excerpts.'
+      : '',
     'Model: ' + (doc.ai ? clean(doc.ai.engine) : 'Not run'),
     '',
     ...doc.findings.map(
@@ -649,8 +889,7 @@ function chooseLocal(event) {
   skipped = 0;
   for (const file of chosen) {
     const path = (file.webkitRelativePath || file.name).replace(/^[^/]+\//, '');
-    if (!supportedPath(path)) continue;
-    if (selection.length >= 40 || bytes + file.size > 120000) {
+    if (!supportedPath(path)) {
       skipped++;
       continue;
     }
@@ -662,9 +901,13 @@ function chooseLocal(event) {
     ' source files · ' +
     Math.ceil(bytes / 1024) +
     ' KB' +
-    (skipped ? ' · ' + skipped + ' over the limit' : '') +
+    (skipped ? ' · ' + skipped + ' unsupported or excluded' : '') +
     ' — ' +
-    selection.map((x) => x.path).join(', ');
+    selection
+      .slice(0, 6)
+      .map((x) => x.path)
+      .join(', ') +
+    (selection.length > 6 ? '…' : '');
 }
 $('#files-input').onchange = chooseLocal;
 $('#folder-input').onchange = chooseLocal;
@@ -804,7 +1047,14 @@ $('#ask-form').onsubmit = async (e) => {
   if (!question) return;
   const mode = $('#chat-mode').value;
   const past = messages.slice(-4);
-  const context = chatContext(doc, activeFile, question, past);
+  let target = doc;
+  if (doc.files[activeFile].pages) {
+    const f = doc.files[activeFile];
+    const number = question.match(/\bline\s+(\d+)/i);
+    const rows = await readPage(f, number ? pageFor(f, +number[1]) : linePage);
+    target = { ...doc, files: doc.files.map((x) => (x === f ? { ...x, rows } : x)) };
+  }
+  const context = chatContext(target, activeFile, question, past);
   $('#prompt-copy').hidden = mode !== 'copy';
   if (mode === 'copy') {
     $('#prompt-text').value = coachPrompt + '\n\n' + context;
@@ -821,9 +1071,9 @@ $('#ask-form').onsubmit = async (e) => {
   try {
     let answer, engine;
     if (mode === 'rules') {
-      answer = localAnswer(question, doc, activeFile);
+      answer = localAnswer(question, target, activeFile);
       engine = 'Built-in checks';
-    } else if (serverConfig.ollama) {
+    } else if (serverConfig.ollama && !doc.transient) {
       if (!doc.id) {
         doc = await call('reviews', 'POST', { kind: 'sample' });
         draw();

@@ -1,6 +1,6 @@
 {
   "name": "reviewdesk",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "description": "Private, line-anchored review for GitHub pull requests",
   "private": true,
   "type": "module",
@@ -9,6 +9,7 @@
   },
   "scripts": {
     "start": "node server/local.mjs",
+    "scan": "node scripts/scan.mjs",
     "test": "node --test",
     "build": "node scripts/build.mjs"
   }

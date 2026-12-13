@@ -16,10 +16,13 @@ for (const [url, file, type] of [
   ['/ui.js', 'public/ui.js', 'text/javascript'],
   ['/theme.css', 'public/theme.css', 'text/css'],
   ['/icon.svg', 'public/icon.svg', 'image/svg+xml'],
+  ['/stream.mjs', 'src/stream.mjs', 'text/javascript'],
+  ['/flow.mjs', 'src/flow.mjs', 'text/javascript'],
   ['/engine.mjs', 'src/engine.mjs', 'text/javascript'],
 ])
   assets[url] = [type, read(file)];
 const core = [
+  'src/flow.mjs',
   'src/engine.mjs',
   'src/storage.mjs',
   'src/insights.mjs',
